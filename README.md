@@ -30,6 +30,7 @@ DISC is any image `ok_converter_common` reads that keeps whole sectors: `.cue` /
 | `models/fighters/<id>.glb` | a fighter: its skeleton, every move as a clip, 4 costumes (`KHR_materials_variants`) |
 | `models/arenas/<id>.glb` | an arena: its floor and its backdrop |
 | `textures` | PNG: costumes, faces, floors, backdrops, effects, menus, portraits, loading screens, story pictures |
+| `textures/interface` | the menus', the select screen's and the fight's pieces in one picture, with the manifest's `interface` naming them; what is behind the select screen |
 | `sounds/<bank>` | effects and the voices of a fight, WAV |
 | `music`, `music/tunes` | the streamed music, and the story's sequences rendered, FLAC |
 | `voices` | the story's and the endings' speech, FLAC |
@@ -40,14 +41,29 @@ sounds, 26 pieces of music, 25 tunes, 1,076 voice lines and 12 movies. The field
 disc's formats and the meaning of the move data in [docs/FORMATS.md](docs/FORMATS.md).
 
 1 unit is 1000 of the game's; times are in ticks of 1/60 second. A fighter's node `travel` holds what a clip moves it over
-the floor, its child `hip` the body; `bone_NN` are the game's bones, `soft` a skinned mesh of joints, skirts, coats and
-hair, `extra_N` other hands or faces, hidden by a scale of 0 (`extras.replaces` names the bone whose model gives way). A
-clip's `extras` hold `sounds` (`[tick, id]`: below 32 an id of the bank `common`, from 32 on, less 32, one of the fighter's
+the floor, its child `hip` the body; `bone_NN` are the game's bones, `cloth_NN` the pieces of skirts, coats, ties and
+scarves, `soft` a skinned mesh of all that and the joints, `extra_N` other hands or faces, hidden by a scale of 0
+(`extras.replaces` names the bone whose model gives way). A clip's `extras` hold `models` (`[tick, [names]]`: the `extra_N`
+worn from that tick on), `sounds` (`[tick, id]`: below 32 an id of the bank `common`, from 32 on, less 32, one of the fighter's
 `voice`), `hits` (when, where and how it hits) and `then` (the clip that follows by itself). A material's
 `extras.psxBlend` is the console's blending, as glTF only has one kind.
 
 The pack is the same bytes with any number of threads. Float maths beyond the basic operations goes through a pinned
 `libm`, so that it is the same on every platform too.
+
+Cloth and hair swing by the game's own rules, not by clips: a node that does has `extras.swing`, in metres, radians and
+ticks. It turns by `Ry(y) * Rx(x)` on its parent, and goes on once a tick, parents first, `at` its angles and `v` their
+speeds, 0 at first:
+
+1. `a` is how much the step of its place (`swing.place` on its parent, or else its translation) grew since the last tick,
+   times `inertia`; X and Y are its axes in the world.
+2. `v.x += -a·Y - v.x * damp`, `at.x += v.x`; at an end of `x` (`[least, most]`) it stops there with a `v.x` of 0. Then
+   `v.x -= at.x * spring`.
+3. The same about y if there is a `y`, with `+a·X`.
+4. With the axes it has now, `v.x -= gravity * Y.up`, and if there is a `y`, `v.y += gravity * X.up`.
+
+With `thigh`, a bone, the least x is `-(π/2 + the thigh's own turn about x)` instead: a leg lifts the skirt. With `straight`
+it is 0 while the piece above is at its least.
 
 ## As a library
 
@@ -65,7 +81,7 @@ It writes through `ok_converter_common::io::Vfs` and starts no thread when `Ctx:
 
 ## Not done yet
 
-- Skirts, coats and hair hang and follow the legs halfway; in the game they swing. Legs can show through in wide kicks.
+- Clips do not move cloth and hair: the gallery shows them at rest, and what plays the clips has to swing them (above).
 - Projectiles and what else a move's own code does are not in its data: such moves have no `hit`.
 - Effects are only pictures: their animation is in the program and the fighters' code.
 - Arenas do not move: birds, rain, snow, passing signs, lens flare, blinking lights and the front fences are left out. The
@@ -77,8 +93,9 @@ It writes through `ok_converter_common::io::Vfs` and starts no thread when `Ctx:
   worked out, nor are the texts.
 - Tunes have no console reverb. They repeat once, then fade. All are 12 dB louder than the console plays them.
 - Some interface pictures (names, school signs, HERE COMES A NEW CHALLENGER) are grey: the program sets their colours.
-- `then`, the later clips of a move, is found by following its code. 24 special moves hit later than their clips last: most
-  hold the last pose until they land. 19 throws have no `damage`: their own code deals it.
+- What a move's own code does (`then`, `hits`, `motion`, `things`) is found by running it alone: with nobody hit, and the
+  sparks and sounds it calls for left out. A move that starts in the air is run from far above the ground.
+- 19 throws have no `damage`: their own code deals it.
 - Moves have no names in the files read so far: they are listed by their command.
 - The second disc (Evolution), and other releases of the game.
 

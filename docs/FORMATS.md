@@ -42,6 +42,32 @@ palette (y 496 to 499).
 What lies between the bones (elbows, knees, skirts, coats, ties, hair) is drawn by each fighter's own code from tables of
 points in its file: the addresses are in `soft.rs`.
 
+### What swings (`soft.rs`)
+
+Each cloth has a setup function and one that goes on by a tick, in the fighter's file. `soft.rs` runs the setup and reads
+the pieces it leaves: a word of state, then for each piece 96 or 140 bytes (as chains, a piece hanging on the one before it).
+
+| At | |
+|---|---|
+| +20 | its place on its parent, 3 words |
+| +64 | speed about x and y; angles about x and y, in 1/65536 turn |
+| +72 | its number; whether it hangs on the one before; the angle about y it starts with |
+| +78 | length; the weight's divisor; the push for a unit of speed |
+| +84 | spring; damping in 1/256 |
+| +88 | the most x, the least x (negated), the same for y, counted from its first angle |
+
+The README has the rules. The weight's push is 7524 over the divisor. Tiffany's ribbon has no weight, and springs of 1/256;
+Hyo's ponytail twice the weight, a sixteenth of the push, and springs of 1/4096. The first two chains of Hinata's and
+Sakura's skirts are lifted by bones 12 and 9; they and Kyosuke's coat keep the second piece of those chains straight while
+the first is at its limit. Sakura's skirt also ties each chain to the next, with a strength of `96 / length`: 0 in whole
+numbers, so they are not tied.
+
+### What a fighter holds and wears (`code.rs`)
+
+Word 0x14 of a fighter's own file, and of its partner file, is a function that looks at the clip and its tick and gives a
+bone another model (0x80033634 of the program), or hangs a weapon on another bone, at another place. `code::looks` runs it
+for each tick of each clip.
+
 ## Clips (`anim.rs`)
 
 A bank is a table of up to 64 categories, each a table of offsets of up to 100 clips: an animation number is bank x 1000 +
@@ -78,10 +104,36 @@ and, for the two who do not fight, 40 and 39. These eight were matched by eye.
 **State**, 0x14 bytes: u16 animation, i8 blend (its size + 3 ticks to the clip's first pose; 100 added: another way), u8 the
 clip's tick to start from, u8 hit (0, 255: none), u8 stance, u16 speed, u32 code and u32 its argument, u32 the list of
 cancels. A hit's clock starts with the blend, so the first tick that hits is the hit's first tick + blend - start: the
-manifest's `startup`. (After a few common states the blend is as written, without the 3.) Many special moves play their
-next clips from their own code: `code.rs` follows it and gives them as `then`. Where the argument is a throw: u32 address of the thrown one's state, u32, u32 address of a script of {i16 tick,
+manifest's `startup`. (After a few common states the blend is as written, without the 3.)
+A clip's first pose has a step of its own (and one started midway all the steps up to there): it is walked during the blend,
+unless the blend is below zero, or is 0 from tick 0 (0x8004431c). The manifest marks those clips `stays`.
+
+**A state's code** is called once a tick with the fighter and the argument. `code.rs` runs it, and the manifest gives what
+it does by ticks from the state's start (1 is the first): `then`, the clips after the first ({`clip`, its tick to `start`
+from, `at`, `blend`}); `hits`, more blows ({`at`: the first tick that hits, `hit`}); `motion`, how far each tick moves the
+fighter ({`at`, `step`, `pull`: what each tick adds to the step}; ahead, up, to the side, 1000 to a metre;
+`straight`: the way it had at first, even if the fighter turns); `turns`, the ticks [from, to] in which it turns to the
+other one, by 230 of 4096 a tick (+0x13e); `end`, when it ends by itself, or `lands`, when it comes down and common clip 110 follows. Of the fighter's memory: +0x05 the code's own
+step, +0x50 the place (16.16, y down), +0xe0 0 when the clip has ended, +0x134 the animation, +0x138 its tick, +0x13a the blend,
++0x13c how the program moves it (3 as its speed says; 4 falling, and stopped by the ground; 2, 6 and 8 falling until it
+lands; 10 sliding to a stop), +0x168 the stance, +0x17c the speed, +0x18c what is added to it, +0x19c the clock, +0x22c
+the hit.
+
+**Things**, what a move throws or swings (a ball, a bat), are made by 0x80042510 and have code of their own: a function for
+each kind, from the file's word 0x30 on, called once a tick with the thing and its fighter. The manifest's `things` have
+the tick each appears `at` and the last one it can hit in if it meets nothing (`until`); its `place` there, ahead, up and to
+the side of the fighter's, or from the middle of the `bones` named for ahead and for up (null: it is held, and moves
+with a bone); and `hits` and `motion` as a state has them. Their hits' bone 0 is the thing itself. Of a thing's memory:
++0x02 the kind, +0x34 the place, +0x40 the speed, +0x4c what is added to it, +0x58 the hit, +0x6c whether it can hit.
+
+The program's functions are in tables at 0x8007fddc (+0 end, +4 a hit, +0x5c a clip, +0x2c move) and 0x8007e540.
+
+Where the argument is a throw: u32 address of the thrown one's state, u32, u32 address of a script of {i16 tick,
 i16 value, u32 what}, -1 at the end; 0xff000001 and 0xff000005 are damage, in the value's low byte. A grab is a move with
 a throw among its cancels, taken when it has caught someone.
+
+A cancel without a command that is not a throw is taken by itself when the blow has landed (a combination that goes on
+alone): what it does is its `move`, with a move's names.
 
 **Hit**, 0x14 bytes: first tick, ticks, damage, reaction, stun, guard (0x80 only standing, 0x40 only crouching, both:
 none), lift (signed), angle, push, height, two bones (4 bits each, 15 none), a size for each, ..., at 0x0e effect, sound,
@@ -107,6 +159,22 @@ into it here. Not converted: 7 fence, 8 birds, 9 snow, 10 lines, 13 hovering spr
 cycling (0x800824e8), 36 timed sprites. Kind 34, the last arena's falling sprites, stands still here.
 
 The names are those of the versus screens, in the files' order.
+
+## Interface (`interface.rs`)
+
+A screen loads its file's TIMs into VRAM, and its draw lists name for each sprite the texture page, the corner in it, the
+size and the palette. The converter does the same and puts the pieces into one picture, with a clear line about each; the
+manifest's `interface` has their corners and sizes. The places and palettes were read from the draw lists of the running
+game.
+
+| File | Holds |
+| --- | --- |
+| `MENU.BIZ` | The main menu, and the font of 20 by 20. At 0x42000 a picture of 256 by 984, higher than the VRAM: for each of the six entries 164 lines with its text and, at 96, 80, its picture of 104 by 83. Lines too long for a page go on below: from line 80 for the first entry, from line 57 for the next ones |
+| `SELP1.BIZ` | The select screen: faces, words, badges; at 0x6800 the tiles behind it, at 0x27000 where they go: 16 by 15 pairs of the tile (bits 0-4 and 5-9 its corner in steps of 8, bits 10-11 the page after 24) and its palette |
+| `SELP2.BIZ` | Three pictures for each of the 20 fighters: the portrait, the name with the school's banner above it, the school's name. The last two take their colors from `SELP1.BIZ` |
+| `CEFT1.BIZ` | The bars, gauges, digits, badges and names of a fight. What fills the bars is a tile of 8 by 8, repeated through the GPU's texture window; it shimmers in four palettes, in five for each level of the vigor gauge |
+| `VSP.BIZ`, `VSnn.TIZ` | The two teams before a fight; each fighter's picture is used for the main one and for the partner |
+| `OVER.TIZ` | The small letters, as ASCII from the space |
 
 ## Sound (`audio.rs`)
 

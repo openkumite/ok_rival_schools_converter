@@ -1,78 +1,184 @@
 //! What each fighter's own code draws between its rigid parts: pieces that join two bones, and hanging cloth and hair.
-//! They become one mesh skinned to the bones.
+//! They become one mesh skinned to the bones, and to nodes of their own for what swings.
 use crate::bytes::{array, i16};
+use crate::code;
 use crate::disc::Image;
-use crate::math::{V3, sin_cos};
+use crate::math::{M3, SCALE, V3, apply, euler, mul, position};
 use crate::model::Prim;
+use crate::pack::set;
 use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::f64::consts::TAU;
 
 /// A piece between two bones: (fighter, addresses of [points, normals or 0, corners], the two bones, [points at each
 /// bone, quads], texture corners or 0, palette column or colour).
 type Joint = (usize, [usize; 3], [usize; 2], [usize; 2], usize, usize);
 
-/// Chains of points that swing below a bone. The game moves them; here they hang as low as their limits let them.
+/// Chains of points that swing below a bone: the game moves them tick by tick, from what `code` sets up.
 struct Cloth {
     fighter: usize,
     bone: usize,
     chains: usize,
-    roots: usize,
-    /// each chain's direction: the first and the step to the next, or a table
-    yaw: Entry,
-    /// each piece's length, and how far down from the one before it may turn
-    pieces: &'static [(Entry, i32)],
+    /// each piece's length as it is drawn
+    pieces: &'static [Entry],
     /// a second point beside or beyond the others: at every point, or only after the last
     more: Option<([f64; 3], bool)>,
     corners: usize,
     quads: usize,
     uv: usize,
     palette: usize,
+    code: Code,
+    /// it swings to the sides too
+    sways: bool,
+    /// the thighs lift the first two chains
+    thighs: bool,
 }
+
+/// The function that makes a cloth ready, where its pieces are then, and the size of one.
+type Code = (u32, u32, u32);
 
 #[derive(Clone, Copy)]
 enum Entry {
-    /// a first value and the step for each chain
-    Step(i32, i32),
+    /// the same for every chain
+    Long(i32),
     /// one i16 for each chain
     Table(usize),
 }
-use Entry::{Step, Table};
-
-const fn long(l: i32) -> Entry {
-    Step(l, 0)
-}
+use Entry::{Long, Table};
 
 const NONE: Cloth = Cloth {
     fighter: 0,
     bone: 0,
     chains: 0,
-    roots: 0,
-    yaw: long(0),
     pieces: &[],
     more: None,
     corners: 0,
     quads: 0,
     uv: 0x370f4,
     palette: 0,
+    code: (0, 0, 0),
+    sways: false,
+    thighs: false,
 };
-/// All around, from the front left.
-const AROUND: Entry = Step(0x700, 0x200);
 
 #[rustfmt::skip]
 const CLOTHS: [Cloth; 13] = [
-    Cloth { fighter: 1, bone: 0, chains: 8, roots: 0x37558, yaw: Table(0x37598), pieces: &[(Table(0x375a8), 0x480), (long(265), 0)], corners: 0x37520, quads: 14, palette: 0x70, ..NONE },
-    Cloth { fighter: 3, bone: 8, chains: 8, roots: 0x37134, yaw: AROUND, pieces: &[(long(150), 0x280), (long(170), 0x100)], corners: 0x37274, quads: 16, palette: 0xc0, ..NONE },
-    Cloth { fighter: 7, bone: 0, chains: 1, roots: 0x37198, yaw: long(0x800), pieces: &[(long(150), 0x280), (long(150), 0x200), (long(128), 0x200)], more: Some(([-100., 0., 0.], true)), corners: 0x371e8, quads: 3, uv: 0x3718c, palette: 0x40 },
-    Cloth { fighter: 13, bone: 0, chains: 1, roots: 0x371a8, yaw: long(0x800), pieces: &[(long(150), 0x200), (long(150), 0x180), (long(150), 0x180)], more: Some(([-100., 0., 0.], true)), corners: 0x371f8, quads: 3, uv: 0x3719c, palette: 0xa0 },
-    Cloth { fighter: 14, bone: 1, chains: 4, roots: 0x37510, yaw: Step(0x2aa, -0x155), pieces: &[(long(126), 0x280), (long(90), 0x100)], more: Some(([0., 30., 62.], false)), corners: 0x37408, quads: 9, palette: 0xa0, ..NONE },
-    Cloth { fighter: 14, bone: 0, chains: 6, roots: 0x37550, yaw: Table(0x37580), pieces: &[(Table(0x3758c), 0x2c0)], corners: 0x3748c, quads: 5, uv: 0x37118, palette: 0x50, ..NONE },
-    Cloth { fighter: 15, bone: 0, chains: 4, roots: 0x37120, pieces: &[(Table(0x3722c), 0x280)], corners: 0x37180, quads: 3, palette: 0xe0, ..NONE },
-    Cloth { fighter: 18, bone: 8, chains: 8, roots: 0x37160, yaw: AROUND, pieces: &[(long(150), 0x200), (long(170), 0x100)], corners: 0x37260, quads: 16, palette: 0xc0, ..NONE },
-    Cloth { fighter: 18, bone: 1, chains: 1, roots: 0x37564, pieces: &[(long(150), 0x200), (long(150), 0x180), (long(128), 0x180)], more: Some(([-72., 0., 0.], true)), corners: 0x37438, quads: 3, uv: 0x37154, palette: 0x120, ..NONE },
-    Cloth { fighter: 19, bone: 8, chains: 8, roots: 0x37114, yaw: AROUND, pieces: &[(Table(0x37620), 0x380)], corners: 0x371d4, quads: 8, palette: 0x180, ..NONE },
-    Cloth { fighter: 20, bone: 0, chains: 6, roots: 0x37374, yaw: Table(0x373a4), pieces: &[(Table(0x373b0), 0x2c0)], corners: 0x37360, quads: 5, uv: 0x3712c, palette: 0xa0, ..NONE },
-    Cloth { fighter: 22, bone: 8, chains: 8, roots: 0x37158, yaw: AROUND, pieces: &[(Table(0x375e8), 0x280)], corners: 0x37218, quads: 8, palette: 0x130, ..NONE },
-    Cloth { fighter: 24, bone: 0, chains: 6, roots: 0x374ec, yaw: Table(0x3751c), pieces: &[(Table(0x37528), 0x480)], corners: 0x374d4, quads: 6, palette: 0x30, ..NONE },
+    Cloth { fighter: 1, bone: 0, chains: 8, pieces: &[Table(0x375a8), Long(265)], corners: 0x37520, quads: 14, palette: 0x70, code: (0x8010_6010, 0x8010_979c, 140), ..NONE },
+    Cloth { fighter: 3, bone: 8, chains: 8, pieces: &[Long(150), Long(170)], corners: 0x37274, quads: 16, palette: 0xc0, code: (0x8010_59fc, 0x8010_a5e0, 140), thighs: true, ..NONE },
+    Cloth { fighter: 7, bone: 0, chains: 1, pieces: &[Long(150), Long(150), Long(128)], more: Some(([-100., 0., 0.], true)), corners: 0x371e8, quads: 3, uv: 0x3718c, palette: 0x40, code: (0x8010_60f0, 0x8010_9ff0, 96), sways: true, ..NONE },
+    Cloth { fighter: 13, bone: 0, chains: 1, pieces: &[Long(150), Long(150), Long(150)], more: Some(([-100., 0., 0.], true)), corners: 0x371f8, quads: 3, uv: 0x3719c, palette: 0xa0, code: (0x8010_61d0, 0x8010_9ac4, 96), sways: true, ..NONE },
+    Cloth { fighter: 14, bone: 1, chains: 4, pieces: &[Long(126), Long(90)], more: Some(([0., 30., 62.], false)), corners: 0x37408, quads: 9, palette: 0xa0, code: (0x8010_6298, 0x8010_ad98, 96), ..NONE },
+    Cloth { fighter: 14, bone: 0, chains: 6, pieces: &[Table(0x3758c)], corners: 0x3748c, quads: 5, uv: 0x37118, palette: 0x50, code: (0x8010_7304, 0x8010_b15c, 96), ..NONE },
+    Cloth { fighter: 15, bone: 0, chains: 4, pieces: &[Table(0x3722c)], corners: 0x37180, quads: 3, palette: 0xe0, code: (0x8010_5450, 0x8010_7d3c, 96), sways: true, ..NONE },
+    Cloth { fighter: 18, bone: 8, chains: 8, pieces: &[Long(150), Long(170)], corners: 0x37260, quads: 16, palette: 0xc0, code: (0x8010_63b4, 0x8010_ab1c, 140), thighs: true, ..NONE },
+    Cloth { fighter: 18, bone: 1, chains: 1, pieces: &[Long(150), Long(150), Long(128)], more: Some(([-72., 0., 0.], true)), corners: 0x37438, quads: 3, uv: 0x37154, palette: 0x120, code: (0x8010_619c, 0x8010_b4a0, 140), ..NONE },
+    Cloth { fighter: 19, bone: 8, chains: 8, pieces: &[Table(0x37620)], corners: 0x371d4, quads: 8, palette: 0x180, code: (0x8010_582c, 0x8010_8718, 140), ..NONE },
+    Cloth { fighter: 20, bone: 0, chains: 6, pieces: &[Table(0x373b0)], corners: 0x37360, quads: 5, uv: 0x3712c, palette: 0xa0, code: (0x8010_5f14, 0x8010_87b0, 96), ..NONE },
+    Cloth { fighter: 22, bone: 8, chains: 8, pieces: &[Table(0x375e8)], corners: 0x37218, quads: 8, palette: 0x130, code: (0x8010_5920, 0x8010_a124, 140), ..NONE },
+    Cloth { fighter: 24, bone: 0, chains: 6, pieces: &[Table(0x37528)], corners: 0x374d4, quads: 6, palette: 0x30, code: (0x8010_6038, 0x8010_9e4c, 96), ..NONE },
 ];
+/// Hair that is a chain of bones: the fighter, its first bone, how many, and the code.
+const HAIR: [(usize, usize, usize, Code); 3] = [
+    (8, 15, 3, (0x8010_6728, 0x8010_c504, 96)),
+    (16, 15, 4, (0x8010_5850, 0x8010_7ff4, 96)),
+    (23, 15, 3, (0x8010_679c, 0x8010_b8b4, 96)),
+];
+
+/// A piece of a chain in the game's memory.
+struct Piece {
+    /// its place on the one before it, or on the bone
+    place: V3,
+    /// what its setup turns it to: the side the chain hangs on
+    side: i32,
+    x: [i32; 2],
+    y: [i32; 2],
+    /// 1/29 of 16 lengths; the push for a unit of speed
+    length: i32,
+    push: i32,
+    spring: i32,
+    damp: i32,
+}
+
+/// Runs a cloth's setup and reads the pieces it made.
+fn pieces(program: &[u8], f: &Image, (code, at, size): Code, count: usize) -> Result<Vec<Piece>> {
+    let get = code::memory(program, f, code);
+    let read = |i: usize| {
+        let o = at + 4 + i as u32 * size;
+        let half = |n: u32| i32::from(get(o + 64 + 2 * n) as u16 as i16);
+        let whole = |n: u32| f64::from(get(o + 20 + 4 * n).cast_signed());
+        let p = Piece {
+            place: [whole(0), whole(1), whole(2)],
+            side: half(6),
+            x: [-half(13), half(12)],
+            y: [half(6) - half(15), half(6) + half(14)],
+            length: half(8),
+            push: half(9),
+            spring: half(10),
+            damp: half(11),
+        };
+        ensure!(p.length > 0 && p.push > 0 && p.damp > 0, "a cloth's piece {i} is not set up");
+        Ok(p)
+    };
+    (0..count).map(read).collect()
+}
+
+/// How a node swings, in metres, radians and ticks: see the README.
+fn swing(p: &Piece, sways: bool, thigh: Option<usize>, hair: Option<usize>) -> Value {
+    const UNIT: f64 = TAU / 65536.;
+    // the ponytail's own scales; the ribbon has a spring and no weight
+    let (push, weight, spring) = match hair {
+        Some(16) => (1. / 16., 2., 1. / 4096.),
+        Some(_) => (1., 0., 1. / 256.),
+        None => (1., 1., 0.),
+    };
+    let short = |v: f64| (v * 1e6).round() / 1e6;
+    let mut s = json!({
+        "inertia": short(f64::from(p.push) * push * UNIT / SCALE),
+        "gravity": short(7524. / f64::from(p.length) * weight * UNIT),
+        "spring": short(f64::from(p.spring) * spring),
+        "damp": short(f64::from(p.damp) / 256.),
+        "x": p.x.map(|v| short(f64::from(v) * UNIT)),
+    });
+    if sways {
+        let [lo, hi] = p.y;
+        set(&mut s, "y", json!([-hi, -lo].map(|v| short(f64::from(v) * UNIT))));
+    }
+    // (the hair's pieces are shorter here than its bones)
+    if hair.is_some() {
+        set(&mut s, "place", json!(position(p.place)));
+    }
+    if let Some(b) = thigh {
+        set(&mut s, "thigh", format!("bone_{b:02}"));
+    }
+    s
+}
+
+/// A node that moves points of the skinned mesh and swings.
+pub struct Node {
+    /// the bone it hangs on, or, counted on from the bones, the node before it
+    pub on: usize,
+    pub place: V3,
+    /// about x and about y, as it hangs at rest
+    pub turn: [i32; 2],
+    /// where it is, and how it is turned, when no bone is
+    pub rest: (V3, M3),
+    pub swing: Value,
+}
+
+/// How a fighter's hair swings that is bones: their numbers, and how far each is turned about x at rest.
+pub fn hair(program: &[u8], f: &Image, number: usize) -> Result<Vec<(usize, i32, Value)>> {
+    let mut out = vec![];
+    for &(_, first, count, code) in HAIR.iter().filter(|h| h.0 == number) {
+        let mut down = 0;
+        for (i, p) in pieces(program, f, code, count)?.iter().enumerate() {
+            // (the ponytail hangs; the ribbon stays as it is made)
+            let turn = if number == 16 { (-p.x[0] >> 4).min(1024 - down) } else { 0 };
+            down += turn;
+            out.push((first + i, -turn, swing(p, number == 16, None, Some(number))));
+        }
+    }
+    Ok(out)
+}
 
 #[rustfmt::skip]
 const JOINTS: [Joint; 110] = [
@@ -188,91 +294,101 @@ const JOINTS: [Joint; 110] = [
     (24, [0x373b4, 0x37414, 0x3733c], [12, 13], [6, 6], 0x0, 0x99b2ff),
 ];
 
-/// A point of the skinned mesh: its place with every bone unturned, and up to three bones with their share of it.
+/// A point of the skinned mesh: its place when no bone is turned, and the bone or node that moves it.
 #[derive(Clone, Copy)]
 struct Point {
     v: V3,
-    pull: [(usize, f32); 3],
+    by: usize,
 }
 
-/// All the soft parts of a fighter; `rest`: where each bone is when none is turned.
-pub fn parts(f: &Image, number: usize, rest: &[V3]) -> Result<Vec<Prim>> {
+/// All the soft parts of a fighter, and the nodes that swing (they count on from the bones); `rest`: where each bone is
+/// when none is turned.
+pub fn parts(program: &[u8], f: &Image, number: usize, rest: &[V3]) -> Result<(Vec<Prim>, Vec<Node>)> {
     let mut out = vec![];
     for &(_, [points, normals, corners], bones, [n, quads], uv, paint) in JOINTS.iter().filter(|j| j.0 == number) {
         let mut l = vec![];
         let mut turned = vec![];
         for i in 0..n * 2 {
-            let bone = if i < n { bones[0] } else { bones[1] };
-            l.push(Point { v: add(rest, bone, vector(f, points + i * 8)?), pull: only(bone) });
+            let by = if i < n { bones[0] } else { bones[1] };
+            l.push(Point { v: plus(at(rest, by), vector(f, points + i * 8)?), by });
             if normals != 0 {
                 turned.push(vector(f, normals + i * 8)?.map(|c| c as i16));
             }
         }
         quads_of(f, (corners, quads), &l, &turned, (uv, paint), false, &mut out)?;
     }
+    let mut nodes: Vec<Node> = vec![];
     for c in CLOTHS.iter().filter(|c| c.fighter == number) {
         let mut l = vec![];
-        for i in 0..c.chains {
-            let pick = |e: Entry| match e {
-                Step(first, step) => Ok(first + step * i as i32),
-                Table(o) => i16(&f.data, o + i * 2).map(i32::from),
-            };
-            let yaw = match c.yaw {
-                Table(_) => pick(c.yaw)? >> 4,
-                Step(..) => pick(c.yaw)?,
-            };
-            let (sy, cy) = sin_cos(yaw);
-            let (mut p, mut down) = (vector(f, c.roots + i * 8)?, 0);
-            let mut push = |p: V3, k: usize| l.push(Point { v: add(rest, c.bone, p), pull: pull(c.bone, p, k) });
-            // from a point's own axes (z along the chain) to the bone's
-            let turn = |[x, y, z]: V3, down: i32| {
-                let (s, co) = sin_cos(down);
-                let (y, z) = (y * co + z * s, z * co - y * s);
-                [x * cy + z * sy, y, z * cy - x * sy]
-            };
-            let plus = |a: V3, b: V3| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-            push(p, 0);
-            for (k, &(length, limit)) in c.pieces.iter().enumerate() {
-                if let (Some((by, true)), 0) = (c.more, k) {
-                    push(plus(p, turn(by, 0)), 0);
+        let all = pieces(program, f, c.code, c.chains * c.pieces.len())?;
+        for (i, chain) in all.chunks(c.pieces.len()).enumerate() {
+            let (mut p, mut down) = (at(rest, c.bone), 0);
+            let mut end = [0.; 3];
+            for (k, (piece, length)) in chain.iter().zip(c.pieces).enumerate() {
+                let n = nodes.len();
+                let mut piece = Piece { ..*piece };
+                if k == 0 {
+                    end = piece.place;
+                    p = plus(p, end);
                 }
-                // straight down is a quarter turn
-                down = (down + limit).min(1024);
-                p = plus(p, turn([0., 0., f64::from(pick(length)?)], down));
-                push(p, k + 1);
-                if let Some((by, always)) = c.more
+                // it hangs straight down, or as low as it may
+                let turn = (-piece.x[0] >> 4).min(1024 - down);
+                down += turn;
+                // (the code sets this limit anew all the time, to nothing while the piece above is at its own)
+                let straight = matches!(c.fighter, 1 | 3 | 18) && c.chains == 8 && i < 2 && k == 1;
+                if straight {
+                    piece.x[0] = -0x1000;
+                }
+                let m = mul(&euler([0, chain.first().map_or(0, |p| p.side >> 4), 0]), &euler([-down, 0, 0]));
+                let thigh = (c.thighs && k == 0).then(|| [12, 9].get(i).copied()).flatten();
+                let mut swing = swing(&piece, c.sways, thigh, None);
+                if straight {
+                    set(&mut swing, "straight", true);
+                }
+                nodes.push(Node {
+                    on: if k == 0 { c.bone } else { rest.len() + n - 1 },
+                    place: end,
+                    turn: [-turn, piece.side >> 4],
+                    rest: (p, m),
+                    swing,
+                });
+                let by = rest.len() + n;
+                let mut push = |v: V3| l.push(Point { v, by });
+                if k == 0 {
+                    push(p);
+                    if let Some((beside, true)) = c.more {
+                        push(plus(p, apply(&m, beside)));
+                    }
+                }
+                let length = match *length {
+                    Long(l) => l,
+                    Table(o) => i16(&f.data, o + i * 2)?.into(),
+                };
+                end = [0., 0., f64::from(length)];
+                p = plus(p, apply(&m, end));
+                push(p);
+                if let Some((beside, always)) = c.more
                     && (always || k + 1 == c.pieces.len())
                 {
-                    push(plus(p, turn(by, down)), k + 1);
+                    push(plus(p, apply(&m, beside)));
                 }
             }
         }
         quads_of(f, (c.corners, c.quads), &l, &[], (c.uv, c.palette), true, &mut out)?;
     }
-    Ok(out)
+    Ok((out, nodes))
 }
 
 fn vector(f: &Image, o: usize) -> Result<V3> {
     Ok([i16(&f.data, o)?.into(), i16(&f.data, o + 2)?.into(), i16(&f.data, o + 4)?.into()])
 }
 
-fn add(rest: &[V3], bone: usize, v: V3) -> V3 {
-    let r = rest.get(bone).copied().unwrap_or_default();
-    [r[0] + v[0], r[1] + v[1], r[2] + v[2]]
+fn at(rest: &[V3], bone: usize) -> V3 {
+    rest.get(bone).copied().unwrap_or_default()
 }
 
-fn only(bone: usize) -> [(usize, f32); 3] {
-    [(bone, 1.), (0, 0.), (0, 0.)]
-}
-
-/// Which bones move a point of a cloth. shortcut: a skirt follows the thighs halfway instead of being simulated against
-/// them, simulate the chains (0x801064e8 in PL031) if skirts must swing.
-fn pull(bone: usize, p: V3, k: usize) -> [(usize, f32); 3] {
-    if bone != 8 || k == 0 {
-        return only(bone);
-    }
-    let left = (0.5 + p[0] / 400.).clamp(0., 1.) as f32;
-    [(8, 0.5), (12, 0.5 * left), (9, 0.5 * (1. - left))]
+fn plus([a, b, c]: V3, [x, y, z]: V3) -> V3 {
+    [a + x, b + y, c + z]
 }
 
 /// Quads with their four corners in the order of the console's: two triangles, 0 1 2 and 1 2 3.
@@ -298,7 +414,7 @@ fn quads_of(
             clut: 0,
             semi: false,
             double,
-            pull: p.iter().map(|p| p.pull).collect(),
+            pull: p.iter().map(|p| [(p.by, 1.), (0, 0.), (0, 0.)]).collect(),
         };
         if prim.n.is_empty() {
             prim.n = vec![flat(&prim.v); 4];
@@ -316,11 +432,11 @@ fn quads_of(
     Ok(())
 }
 
-/// The way a face looks: out of its first triangle, as the console sees front faces.
+/// The way a face looks: out of its first triangle, as the console sees front faces, and as the program's own normals do.
 fn flat(v: &[[i16; 3]]) -> [i16; 3] {
     let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|i| v.get(i).map(|v| v.map(f64::from))) else { return [0; 3] };
     let (x, y) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-    let n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    let n = [y[1] * x[2] - y[2] * x[1], y[2] * x[0] - y[0] * x[2], y[0] * x[1] - y[1] * x[0]];
     let l = n.iter().map(|c| c * c).sum::<f64>().sqrt().max(1.);
     n.map(|c| (c / l * 4096.) as i16)
 }

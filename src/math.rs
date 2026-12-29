@@ -31,10 +31,18 @@ pub const SCALE: f64 = 1. / 1000.;
 pub fn position(v: V3) -> V3 {
     [v[0] * SCALE, -v[1] * SCALE, -v[2] * SCALE]
 }
+/// A rotation with its axes turned as in [`position`].
+pub fn turned(m: &M3) -> M3 {
+    let s = [1., -1., -1.];
+    std::array::from_fn(|i| std::array::from_fn(|j| m[i][j] * s[i] * s[j]))
+}
+/// The rotation that undoes one.
+pub fn back(m: &M3) -> M3 {
+    std::array::from_fn(|i| m.map(|r| r[i]))
+}
 /// A rotation as a glTF quaternion, axes turned as in [`position`].
 pub fn quaternion(m: &M3) -> [f64; 4] {
-    let s = [1., -1., -1.];
-    let m: M3 = std::array::from_fn(|i| std::array::from_fn(|j| m[i][j] * s[i] * s[j]));
+    let m = turned(m);
     let t = m[0][0] + m[1][1] + m[2][2];
     let q = if t > 0. {
         let s = (t + 1.).sqrt() * 2.;

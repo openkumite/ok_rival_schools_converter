@@ -1,11 +1,12 @@
 //! A fighter: the skeleton, its models and costumes, and every clip of its own, common and team-up banks.
 use crate::anim::{self, BONES, Clip, Pose};
 use crate::bytes::{array, i16, u16};
+use crate::code::{self, Look};
 use crate::disc::{Files, Image};
 use crate::gltf::{Atlas, Glb, Skins, Track, add_clip};
-use crate::math::{V3, euler, position, quaternion};
+use crate::math::{M3, V3, apply, back, euler, mul, position, quaternion, turned};
 use crate::model::{self, Prim};
-use crate::moves::{self, Moves};
+use crate::moves::{self, Lengths, Moves};
 use crate::pack::Writer;
 use crate::pack::set;
 use crate::soft;
@@ -60,6 +61,8 @@ const CLUT_ROW: usize = 496;
 const COSTUMES: usize = 4;
 /// The node of the first bone, after `travel` and `hip`.
 const FIRST: usize = 2;
+/// No bone: what hangs on the hip.
+const ROOT: usize = 31;
 /// Game ticks a second.
 pub const TICKS: f32 = 60.;
 
@@ -96,7 +99,7 @@ fn skeleton(f: &Image) -> Result<Skeleton> {
     Ok(s)
 }
 
-/// The bone an extra model stands in for (an open hand, a face): the one whose model has the nearest bounds.
+/// The bone an extra model that no clip uses would stand in for: the one whose model has the nearest bounds.
 fn replaces(extra: &[Prim], bones: &[Vec<Prim>]) -> usize {
     let bounds = |m: &[Prim]| {
         let mut b = [[i32::MAX, i32::MIN]; 3];
@@ -129,13 +132,121 @@ fn costumes(files: &Files, number: usize) -> Result<Vec<Vram>> {
     Ok((0..COSTUMES).map(row).collect())
 }
 
+/// The clips' numbers as the game counts them.
+fn animation(bank: &str, id: usize) -> usize {
+    if bank == "common" { id } else { 1000 + id }
+}
+
+/// A place and a turn.
+type Stand = (V3, M3);
+
+fn on((at, turned): &Stand, (place, turn): &Stand) -> Stand {
+    let [x, y, z] = apply(turned, *place);
+    ([at[0] + x, at[1] + y, at[2] + z], mul(turned, turn))
+}
+
+/// Where a held thing is, seen from the bone it hangs on in the model, while it is on another one.
+fn held_at(skeleton: &Skeleton, home: usize, look: &Look, pose: &Pose) -> Stand {
+    let whole = |bone: usize| {
+        let mut l = vec![];
+        let mut next = Some(bone);
+        while let Some(b) = next {
+            l.push((
+                skeleton.offsets.get(b).copied().unwrap_or_default().map(f64::from),
+                euler(pose.turn.get(b).copied().unwrap_or_default()),
+            ));
+            next = skeleton.parents.get(b).copied().flatten();
+        }
+        l.iter().rev().fold(([0.; 3], euler([0; 3])), |a, b| on(&a, b))
+    };
+    let local = (look.place.map(f64::from), euler(look.turn));
+    if look.parent == home {
+        return local;
+    }
+    let ((from, turned), there) = (whole(home), on(&whole(look.parent), &local));
+    let back = back(&turned);
+    let [a, b, c] = there.0;
+    (apply(&back, [a - from[0], b - from[1], c - from[2]]), mul(&back, &there.1))
+}
+
+/// The looks of all bones, each from a tick on.
+type Looks = Vec<(u32, Vec<Look>)>;
+
+/// What a fighter's own code does to its looks.
+struct Dress {
+    /// how it stands
+    usual: Vec<Look>,
+    /// of a clip of a bank, by its number: the looks from a tick on
+    clips: BTreeMap<(&'static str, usize), Looks>,
+}
+
+impl Dress {
+    fn read(
+        program: &[u8],
+        s: &Skeleton,
+        files: [(&Image, &[&'static str]); 2],
+        read: &[(&'static str, Clip)],
+    ) -> Self {
+        let made = |(i, (o, p)): (usize, (&[i16; 3], &Option<usize>))| Look {
+            model: i,
+            parent: p.unwrap_or(ROOT),
+            place: o.map(i32::from),
+            turn: [0; 3],
+        };
+        let made: Vec<_> = s.offsets.iter().zip(&s.parents).enumerate().map(made).collect();
+        let mut clips = BTreeMap::new();
+        for (partner, (file, banks)) in [false, true].into_iter().zip(files) {
+            let list: Vec<_> = read
+                .iter()
+                .filter(|(bank, _)| banks.contains(bank))
+                .flat_map(|(bank, c)| c.ids.iter().map(move |&id| (*bank, id, c.keys.last().map_or(0, |k| k.0))))
+                .collect();
+            let numbers: Vec<_> = list.iter().map(|&(bank, id, ticks)| (animation(bank, id), ticks)).collect();
+            let all = code::looks(program, file, &made, partner, &numbers);
+            clips.extend(list.iter().map(|&(bank, id, _)| (bank, id)).zip(all));
+        }
+        let usual = clips.get(&("common", 1)).and_then(|l| l.first()).map_or(made, |l| l.1.clone());
+        Self { usual, clips }
+    }
+    /// The looks of a clip: of several numbers it has, those of the first that is not all as usual.
+    fn of(&self, bank: &'static str, ids: &[usize]) -> &[(u32, Vec<Look>)] {
+        let all = || ids.iter().filter_map(|&id| self.clips.get(&(bank, id)));
+        all().find(|l| l.iter().any(|l| l.1 != self.usual)).or(all().next()).map_or(&[], Vec::as_slice)
+    }
+    /// The bones no clip moves, that hang elsewhere at times.
+    fn held(&self) -> Vec<usize> {
+        let other = |b: usize| self.clips.values().flatten().any(|(_, l)| l.get(b) != self.usual.get(b));
+        (BONES..self.usual.len()).filter(|&b| other(b)).collect()
+    }
+    /// The bone a model is given to.
+    fn wearer(&self, model: usize) -> Option<usize> {
+        self.clips.values().flatten().find_map(|(_, l)| l.iter().position(|l| l.model == model))
+    }
+}
+
 pub fn convert(files: &Files, w: &mut Writer, number: usize) -> Result<Value> {
     let name = FIGHTERS.get(number - 1).context("no such fighter")?;
     let id = format!("pl{number:02}");
     let f = Image { data: files.get(&format!("PL{number:02}1.BIZ"))?, base: BASE };
     let team = Image { data: files.get(&format!("PL{number:02}3.BIZ"))?, base: PARTNER_BASE };
     let models = model::read(&f.data, 0x24000)?;
-    let skeleton = skeleton(&f)?;
+    let program = code::program(files)?;
+    let mut skeleton = skeleton(&f)?;
+    let common = files.get("COMMOT.BIZ")?;
+    let banks = [("common", common.as_slice()), ("own", part(&f, 0xc000)?), ("team", part(&team, 0x4000)?)];
+    let mut read = vec![];
+    for (bank, d) in banks {
+        read.extend(anim::read(d).with_context(|| format!("the {bank} clips"))?.into_iter().map(|c| (bank, c)));
+    }
+    let dress = Dress::read(&program, &skeleton, [(&f, &["common", "own"]), (&team, &["team"])], &read);
+    // what is held hangs where it is while the fighter stands
+    for b in dress.held() {
+        if let (Some(l), Some(o), Some(p)) =
+            (dress.usual.get(b), skeleton.offsets.get_mut(b), skeleton.parents.get_mut(b))
+        {
+            (*o, *p) = (l.place.map(|v| v as i16), Some(l.parent).filter(|&p| p < b));
+        }
+    }
     let count = skeleton.offsets.len();
     let (bones, extras) = models.split_at_checked(count).with_context(|| format!("{} models", models.len()))?;
     let vrams = costumes(files, number)?;
@@ -147,7 +258,8 @@ pub fn convert(files: &Files, w: &mut Writer, number: usize) -> Result<Value> {
         let [x, y, z] = p.and_then(|p| rest.get(p).copied()).unwrap_or_default();
         rest.push([x + f64::from(o[0]), y + f64::from(o[1]), z + f64::from(o[2])]);
     }
-    let soft = soft::parts(&f, number, &rest)?;
+    let (soft, swings) = soft::parts(&program, &f, number, &rest)?;
+    let hair = soft::hair(&program, &f, number)?;
     let atlas = Atlas::new(models.iter().flatten().chain(&soft))?;
     let mut skins = Skins::new(&mut g, &atlas, &vrams)?;
     g.variants = (1..=COSTUMES).map(|i| json!({"name": format!("Costume {i}")})).collect();
@@ -159,16 +271,33 @@ pub fn convert(files: &Files, w: &mut Writer, number: usize) -> Result<Value> {
         if let Some(mesh) = skins.mesh(&mut g, &atlas, m, &format!("bone_{i:02}")) {
             set(&mut n, "mesh", mesh);
         }
+        if let Some(l) = dress.usual.get(i).filter(|l| l.turn != [0; 3]) {
+            set(&mut n, "rotation", json!(quaternion(&euler(l.turn))));
+        }
+        if let Some((_, turn, swing)) = hair.iter().find(|h| h.0 == i) {
+            set(&mut n, "rotation", json!(quaternion(&euler([*turn, 0, 0]))));
+            set(&mut n, "extras", json!({"swing": swing}));
+        }
         g.nodes.push(n);
     }
-    let mut children = vec![vec![]; count + FIRST];
+    let side = |[x, y]: [i32; 2]| mul(&euler([0, y, 0]), &euler([x, 0, 0]));
+    for (i, n) in swings.iter().enumerate() {
+        g.nodes.push(json!({"name": format!("cloth_{i:02}"), "translation": position(n.place),
+            "rotation": quaternion(&side(n.turn)), "extras": {"swing": n.swing}}));
+    }
+    let mut children = vec![vec![]; count + swings.len() + FIRST];
+    for (i, n) in swings.iter().enumerate() {
+        if let Some(l) = children.get_mut(n.on + FIRST) {
+            l.push(count + i + FIRST);
+        }
+    }
     for (i, p) in skeleton.parents.iter().enumerate() {
         if let Some(l) = children.get_mut(p.map_or(FIRST - 1, |p| p + FIRST)) {
             l.push(i + FIRST);
         }
     }
     for (i, m) in extras.iter().enumerate() {
-        let bone = replaces(m, bones);
+        let bone = dress.wearer(count + i).unwrap_or_else(|| replaces(m, bones));
         if let Some(mesh) = skins.mesh(&mut g, &atlas, m, &format!("extra_{i}")) {
             // hidden until asked for
             g.nodes.push(json!({"name": format!("extra_{i}"), "mesh": mesh, "scale": [0, 0, 0],
@@ -180,7 +309,9 @@ pub fn convert(files: &Files, w: &mut Writer, number: usize) -> Result<Value> {
     }
     if let Some(mesh) = skins.mesh(&mut g, &atlas, &soft, "soft") {
         g.nodes.push(json!({"name": "soft", "mesh": mesh}));
-        let rest: Vec<_> = rest.iter().map(|&v| position(v)).collect();
+        let plain = |&v: &V3| (position(v), euler([0; 3]));
+        let rest: Vec<_> =
+            rest.iter().map(plain).chain(swings.iter().map(|n| (position(n.rest.0), turned(&n.rest.1)))).collect();
         g.skin(g.nodes.len() - 1, FIRST, &rest);
     }
     for (n, l) in g.nodes.iter_mut().zip(children) {
@@ -189,19 +320,17 @@ pub fn convert(files: &Files, w: &mut Writer, number: usize) -> Result<Value> {
         }
     }
 
-    let mut moves = Moves::read(files, &f, &f)?;
-    moves.append(Moves::read(files, &team, &f)?);
-    let common = files.get("COMMOT.BIZ")?;
-    let (mut clips, mut names) = (vec![], BTreeMap::new());
-    let banks = [("common", common.as_slice()), ("own", part(&f, 0xc000)?), ("team", part(&team, 0x4000)?)];
-    for (bank, d) in banks {
-        for c in anim::read(d).with_context(|| format!("the {bank} clips"))? {
-            for id in &c.ids {
-                names.insert(format!("{bank}_{id:03}"), clip_name(bank, &c));
-            }
-            clips.push(write_clip(&mut g, bank, &c, &moves));
+    let (mut lengths, mut names) = (Lengths::new(), BTreeMap::new());
+    for (bank, c) in &read {
+        let ticks = c.keys.last().map_or(0, |k| k.0);
+        for &id in &c.ids {
+            lengths.insert((*bank, id), (ticks, c.then.is_some_and(|t| c.ids.contains(&t))));
+            names.insert(format!("{bank}_{id:03}"), clip_name(bank, c));
         }
     }
+    let mut moves = Moves::read(files, &f, &f, &lengths)?;
+    moves.append(Moves::read(files, &team, &f, &lengths)?);
+    let clips: Vec<_> = read.iter().map(|(bank, c)| write_clip(&mut g, bank, c, &moves, &skeleton, &dress)).collect();
     let triangles: usize = bones.iter().flatten().chain(&soft).map(|p| p.v.len() - 2).sum();
     let glb = g.finish()?;
     let file = w.save(format!("models/fighters/{id}.glb"), &glb)?;
@@ -240,13 +369,14 @@ fn part(f: &Image, o: usize) -> Result<&[u8]> {
     f.data.get(o..).context("the file is cut short")
 }
 
-/// Poses between two keys whose turns are far apart: the game adds angles, a player turns the short way.
-fn between(keys: &[(u32, Pose)]) -> Vec<(f32, Pose)> {
+/// Poses between two keys whose turns are far apart, or that are more than `longest` ticks from each other: the game adds
+/// angles, a player turns the short way.
+fn between(keys: &[(u32, Pose)], longest: u32) -> Vec<(f32, Pose)> {
     let Some(&(first, start)) = keys.first() else { return vec![] };
     let mut out = vec![(first as f32, start)];
     for ((t0, a), (t1, b)) in keys.iter().zip(keys.iter().skip(1)) {
         let most = a.turn.as_flattened().iter().zip(b.turn.as_flattened()).map(|(x, y)| x.abs_diff(*y)).max();
-        let steps = (most.unwrap_or(0) / 300 + 1).min((t1 - t0).max(1)).cast_signed();
+        let steps = (most.unwrap_or(0) / 300 + 1).max((t1 - t0) / longest).min((t1 - t0).max(1)).cast_signed();
         for s in 1..=steps {
             let mix = |x: i32, y: i32| x + (y - x) * s / steps;
             let mut p = *b;
@@ -263,14 +393,27 @@ fn clip_name(bank: &str, c: &Clip) -> String {
     format!("{bank}_{:03}", c.ids.first().unwrap_or(&0))
 }
 
-fn write_clip(g: &mut Glb, bank: &str, c: &Clip, moves: &Moves) -> Value {
-    let keys = between(&c.keys);
+fn write_clip(g: &mut Glb, bank: &'static str, c: &Clip, moves: &Moves, skeleton: &Skeleton, dress: &Dress) -> Value {
+    let looks = dress.of(bank, &c.ids);
+    let held: Vec<_> = dress.held().into_iter().filter_map(|b| Some((b, dress.usual.get(b)?))).collect();
+    let still = looks.iter().all(|(_, l)| held.iter().all(|&(b, u)| l.get(b) == Some(u)));
+    // (what changes hands needs every tick)
+    let keys = between(&c.keys, if still { u32::MAX } else { 1 });
     let times: Vec<f32> = keys.iter().map(|k| k.0 / TICKS).collect();
     let mut tracks = vec![(0, Track::Moves(keys.iter().map(|k| position(k.1.travel.map(f64::from))).collect()))];
     tracks.push((1, Track::Moves(keys.iter().map(|k| position(k.1.root.map(f64::from))).collect())));
     for b in 0..BONES {
         let turn = |p: &Pose| quaternion(&euler(p.turn.get(b).copied().unwrap_or_default()));
         tracks.push((b + FIRST, Track::Turns(keys.iter().map(|k| turn(&k.1)).collect())));
+    }
+    for (b, home) in held.iter().filter(|_| !still) {
+        let stand = |(tick, pose): &(f32, Pose)| {
+            let look = looks.iter().rev().find(|l| l.0 as f32 <= *tick).and_then(|l| l.1.get(*b)).unwrap_or(home);
+            held_at(skeleton, home.parent, look, pose)
+        };
+        let all: Vec<_> = keys.iter().map(stand).collect();
+        tracks.push((b + FIRST, Track::Moves(all.iter().map(|s| position(s.0)).collect())));
+        tracks.push((b + FIRST, Track::Turns(all.iter().map(|s| quaternion(&s.1)).collect())));
     }
     let id = c.ids.first().copied().unwrap_or(0);
     let name = clip_name(bank, c);
@@ -283,6 +426,18 @@ fn write_clip(g: &mut Glb, bank: &str, c: &Clip, moves: &Moves) -> Value {
     let mut extras = json!({"ticks": ticks, "ids": c.ids, "then": then, "sounds": sounds, "events": other});
     if !hits.is_empty() {
         set(&mut extras, "hits", hits);
+    }
+    // the models shown from a tick on in place of the bones' own
+    let count = skeleton.offsets.len();
+    let mut models: Vec<(u32, Vec<String>)> = vec![];
+    for (tick, l) in looks {
+        let now: Vec<_> = l.iter().filter_map(|l| Some(format!("extra_{}", l.model.checked_sub(count)?))).collect();
+        if models.last().map_or(!now.is_empty(), |m| m.1 != now) {
+            models.push((*tick, now));
+        }
+    }
+    if !models.is_empty() {
+        set(&mut extras, "models", json!(models));
     }
     add_clip(g, &name, &times, tracks, extras);
     json!({"name": name, "ticks": ticks, "label": moves.label(bank, &c.ids), "loops": c.then == Some(id)})

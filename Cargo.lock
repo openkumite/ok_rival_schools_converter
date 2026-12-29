@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "ok_rival_schools_converter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cargo-husky",

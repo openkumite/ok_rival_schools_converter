@@ -27,7 +27,7 @@ struct Move {
 struct State {
     animation: usize,
     /// ticks to its first pose, and the clip's tick it starts from
-    blend: u8,
+    blend: i8,
     start: u8,
     hit: u8,
     stance: u8,
@@ -44,12 +44,18 @@ struct Reader<'a> {
     /// The fighter's own file, for the size of its blows: the partner's file has none.
     own: &'a Image,
     team: bool,
+    program: Vec<u8>,
+    lengths: &'a Lengths,
 }
+
+/// (bank, clip number) -> its ticks, and whether it goes round.
+pub type Lengths = BTreeMap<(&'static str, usize), (u32, bool)>;
 
 impl Moves {
     /// Reads the commands of a fighter's file, or the team-up attacks of its partner's file.
-    pub fn read(files: &Files, f: &Image, own: &Image) -> Result<Moves> {
-        let r = Reader { files, f, own, team: f.base != own.base };
+    pub fn read(files: &Files, f: &Image, own: &Image, lengths: &Lengths) -> Result<Moves> {
+        let program = code::program(files)?;
+        let r = Reader { files, f, own, team: f.base != own.base, program, lengths };
         let mut out = Moves { list: vec![], hits: BTreeMap::new() };
         for o in r.list(f.need(4)?)? {
             let m = r.command(o, true).with_context(|| format!("the move at {o:#x}"))?;
@@ -168,10 +174,18 @@ impl Reader<'_> {
                     (a, n) => json!([a, u16::from(a) + u16::from(n)]),
                 },
             );
-            if let Some(t) = state.as_ref().and_then(|s| self.throw(s)) {
+            if let Some((s, mut t)) = state.as_ref().and_then(|s| Some((s, self.throw(s)?))) {
+                self.follow(s, false, &mut t)?;
                 set(&mut j, "throw", t);
             }
-            let j = ["command", "clip", "at", "throw"]
+            // one without a command comes by itself, when the blow has landed: a move of its own
+            let own = clip.is_some_and(|(bank, n)| bank == "own" && n != 2);
+            if let Some(s) = state.as_ref().filter(|_| own && command.is_empty() && j.get("throw").is_none()) {
+                let mut m = json!({});
+                self.does(s, false, &mut m)?;
+                set(&mut j, "move", m);
+            }
+            let j = ["command", "clip", "at", "throw", "move"]
                 .iter()
                 .filter_map(|k| Some((k.to_string(), j.get_mut(*k)?.take())))
                 .collect();
@@ -179,26 +193,7 @@ impl Reader<'_> {
         }
         if let Some(s) = state {
             set(&mut j, "stance", stances.get(usize::from(s.stance)).copied());
-            if s.speed != 0 {
-                set(&mut j, "ticks", s.speed);
-            }
-            if s.hit != 0 && s.hit != 255 {
-                let hit = self.hit(s.hit)?;
-                // the state's clock starts with the blend (0x80034700): the first tick that hits, from 1
-                let from = hit.get("from").and_then(Value::as_i64).unwrap_or(0);
-                set(&mut j, "startup", (from + i64::from(s.blend) - i64::from(s.start)).max(1));
-                set(&mut j, "hit", hit);
-            }
-            set(&mut j, "blend", s.blend);
-            set(&mut j, "start", s.start);
-            // the clips its own code plays after the first
-            let next = code::clips(d, self.f.base, s.code, s.argument as u32);
-            let next = next.iter().filter(|n| n.0 != s.animation).filter_map(|&(a, from)| Some((self.clip(a)?, from)));
-            let next: Vec<_> =
-                next.map(|((b, n), from)| json!({"clip": format!("{b}_{n:03}"), "start": from})).collect();
-            if !next.is_empty() {
-                set(&mut j, "then", next);
-            }
+            self.does(&s, needs & 7 == 4, &mut j)?;
             if let Some(t) = self.throw(&s) {
                 set(&mut j, "throw", t);
             }
@@ -218,6 +213,94 @@ impl Reader<'_> {
         Ok(Move { json: j, command, clip })
     }
 
+    /// A state's speed, blow and blend, and what its code does.
+    fn does(&self, s: &State, air: bool, j: &mut Value) -> Result<()> {
+        if s.speed != 0 {
+            set(j, "ticks", s.speed);
+        }
+        if s.hit != 0 && s.hit != 255 {
+            let hit = self.hit(s.hit)?;
+            // the state's clock starts with the blend (0x80034700): the first tick that hits, from 1
+            let from = hit.get("from").and_then(Value::as_i64).unwrap_or(0);
+            set(j, "startup", (from + i64::from(s.blend.unsigned_abs()) - i64::from(s.start)).max(1));
+            set(j, "hit", hit);
+        }
+        set(j, "blend", s.blend.unsigned_abs());
+        if s.blend < 0 {
+            set(j, "stays", true);
+        }
+        set(j, "start", s.start);
+        self.follow(s, air, j)
+    }
+
+    /// What a state's own code does.
+    fn follow(&self, s: &State, air: bool, j: &mut Value) -> Result<()> {
+        if s.code.checked_sub(self.f.base).is_none_or(|o| o >= self.f.data.len()) {
+            return Ok(());
+        }
+        let length = |a| self.lengths.get(&self.clip(a)?).copied();
+        let start = code::Start {
+            code: s.code,
+            argument: s.argument,
+            animation: s.animation,
+            blend: s.blend,
+            start: s.start,
+            stance: s.stance,
+            air,
+        };
+        let run = code::run(&self.program, self.f, start, &length);
+        let clips = run.clips.iter().filter_map(|&(at, a, from, blend)| {
+            let (bank, n) = self.clip(a)?;
+            let mut j = json!({"clip": format!("{bank}_{n:03}"), "start": from, "at": at, "blend": blend.abs() % 100});
+            if blend < 0 || blend == 0 && from == 0 {
+                set(&mut j, "stays", true);
+            }
+            Some(j)
+        });
+        let clips: Vec<_> = clips.collect();
+        if !clips.is_empty() {
+            set(j, "then", clips);
+        }
+        let hits = run.hits.iter().map(|&(at, n)| Ok(json!({"at": at, "hit": self.hit(n)?})));
+        let hits = hits.collect::<Result<Vec<_>>>()?;
+        if !hits.is_empty() {
+            set(j, "hits", hits);
+        }
+        let motion = run.motion.iter().map(|(at, step, pull)| {
+            let mut j = json!({"at": at, "step": step, "pull": pull});
+            if run.straight.contains(at) {
+                set(&mut j, "straight", true);
+            }
+            j
+        });
+        let motion: Vec<_> = motion.collect();
+        if !run.turns.is_empty() {
+            set(j, "turns", run.turns.iter().map(|t| json!(t)).collect::<Vec<_>>());
+        }
+        if !motion.is_empty() {
+            set(j, "motion", motion);
+        }
+        if !run.things.is_empty() {
+            let moved = |m: &[(u32, [f64; 3], [f64; 3])]| -> Vec<Value> {
+                m.iter().map(|(at, step, pull)| json!({"at": at, "step": step, "pull": pull})).collect()
+            };
+            let mut things = vec![];
+            for t in &run.things {
+                let hits = t.hits.iter().map(|&(at, n)| Ok(json!({"at": at, "hit": self.hit(n)?})));
+                let hits = hits.collect::<Result<Vec<_>>>()?;
+                things.push(json!({"at": t.at, "until": t.until, "bones": t.bones, "place": t.place, "hits": hits,
+                    "motion": moved(&t.motion)}));
+            }
+            set(j, "things", things);
+        }
+        for (name, tick) in [("end", run.end), ("lands", run.lands)] {
+            if let Some(tick) = tick {
+                set(j, name, tick);
+            }
+        }
+        Ok(())
+    }
+
     /// The state a pointer names: in the file, or (top byte 0xff) one of the program's.
     fn state(&self, o: usize) -> Result<Option<State>> {
         let p = word(&self.f.data, o)?;
@@ -235,8 +318,8 @@ impl Reader<'_> {
         let [blend, start, hit, stance] = array(d, o + 2)?;
         Ok(Some(State {
             animation: u16(d, o)?.into(),
-            // three more than it says; 100 added is another way to blend (0x80034968)
-            blend: (blend.cast_signed().unsigned_abs() + 3) % 100,
+            // three more than it says; 100 added is another way to blend (0x80034968); below zero: without the first step
+            blend: ((blend.cast_signed().unsigned_abs() + 3) % 100).cast_signed() * if blend > 127 { -1 } else { 1 },
             start,
             hit,
             stance,
@@ -295,7 +378,7 @@ impl Reader<'_> {
         let victim = self.f.need(o).ok()?;
         let mut script = self.f.need(o + 8).ok()?;
         let mut damage = vec![];
-        for _ in 0..64 {
+        for _ in 0..256 {
             let (tick, value, code) = (i16(d, script).ok()?, u16(d, script + 2).ok()?, u32(d, script + 4).ok()?);
             if tick < 0 {
                 let name = |a| self.clip(a).map(|(b, n)| format!("{b}_{n:03}"));
