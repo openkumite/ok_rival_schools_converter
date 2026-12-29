@@ -1,6 +1,6 @@
 //! Minimal GLB writer, and the step from GPU primitives to meshes with one packed texture.
 #![allow(clippy::indexing_slicing)] // the arrays this module makes, and `Value` objects
-use crate::math::position;
+use crate::math::{M3, V3, position};
 use crate::{
     model::Prim,
     vram::{self, Rect, Vram},
@@ -60,13 +60,15 @@ impl Glb {
         self.textures.len() - 1
     }
 
-    /// Skins a node's mesh to `count` nodes from `first`; `rest`: where each one is in the mesh, unturned.
-    pub fn skin(&mut self, node: usize, first: usize, rest: &[[f64; 3]]) {
-        let back = |r: &[f64; 3]| {
-            let [x, y, z] = r.map(|c| -c as f32);
-            [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., x, y, z, 1.]
+    /// Skins a node's mesh to the nodes from `first` on; `rest`: where each one is in the mesh, and how it is turned.
+    pub fn skin(&mut self, node: usize, first: usize, rest: &[(V3, M3)]) {
+        let back = |(at, [x, y, z]): &(V3, M3)| {
+            // (by columns; a turn's inverse is its rows)
+            let far = [0, 1, 2].map(|i| -[x, y, z].iter().zip(at).map(|(r, a)| r[i] * a).sum::<f64>());
+            let row = |[a, b, c]: V3, w: f64| [a, b, c, w].map(|v| v as f32);
+            [row(*x, 0.), row(*y, 0.), row(*z, 0.), row(far, 1.)].into_iter().flatten()
         };
-        let m = self.floats(rest.iter().flat_map(back).collect::<Vec<_>>().as_slice(), "MAT4", 16, None);
+        let m = self.floats(&rest.iter().flat_map(back).collect::<Vec<_>>(), "MAT4", 16, None);
         let joints: Vec<usize> = (first..first + rest.len()).collect();
         self.skins.push(json!({"joints": joints, "inverseBindMatrices": m}));
         self.nodes[node]["skin"] = (self.skins.len() - 1).into();

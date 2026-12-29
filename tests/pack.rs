@@ -6,7 +6,7 @@
 
 use ok_converter_common::disc::{Disc, Folder};
 use ok_converter_common::io::{Ctx, DiscFile, Entry, ReadSeek, Vfs};
-use ok_rival_schools_converter::{arena, audio, disc::EXE, disc::Files, fighter, pack, pictures};
+use ok_rival_schools_converter::{arena, audio, disc::EXE, disc::Files, fighter, interface, pack, pictures};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hasher};
@@ -128,7 +128,24 @@ fn the_whole_disc() {
     let files = many.0.into_inner().unwrap();
     assert_eq!(few.0.into_inner().unwrap(), files);
     let list = |list: &str| m[list].as_array().unwrap();
-    assert_eq!(pack::LISTS.map(|l| list(l).len()), [24, 12, 29, 320, 92, 25, 26, 1076, 12, 1415]);
+    assert_eq!(pack::LISTS.map(|l| list(l).len()), [24, 12, 29, 320, 2, 92, 25, 26, 1076, 12, 1415]);
+    // the pieces of the interface lie in their picture; each fighter to choose has a name, a face and a school
+    let sheet = &list("interface")[0];
+    let within = |r: &Value| {
+        (0..2).all(|i| r[i].as_u64().unwrap() + r[i + 2].as_u64().unwrap() <= sheet["size"][i].as_u64().unwrap())
+    };
+    assert!(sheet["pieces"].as_object().unwrap().values().all(within));
+    for (n, school) in sheet["schools"].as_array().unwrap().iter().enumerate() {
+        let school = school.as_str().unwrap();
+        for piece in [
+            format!("name_{:02}", n + 1),
+            format!("face_{:02}", n + 1),
+            format!("school_{school}"),
+            format!("badge_{school}"),
+        ] {
+            assert!(sheet["pieces"].get(&piece).is_some(), "no {piece}");
+        }
+    }
     let count = |key: &str| list("fighters").iter().map(|f| f[key].as_array().unwrap().len()).sum::<usize>();
     assert_eq!((count("clips"), count("moves"), count("textures")), (3855, 1988, 96));
     let sounds = || list("sounds").iter().flat_map(|b| b["items"].as_array().unwrap());
@@ -141,12 +158,22 @@ fn the_whole_disc() {
         }
     }
     let throws = list("fighters").iter().flat_map(|f| f["moves"].as_array().unwrap()).filter(|m| m["kind"] == "throw");
-    assert_eq!(throws.count(), 118);
+    assert_eq!(throws.count(), 120);
     let moves = || list("fighters").iter().flat_map(|f| f["moves"].as_array().unwrap());
-    assert_eq!(moves().filter(|m| m.get("then").is_some()).count(), 183);
+    let has = |key: &str| moves().filter(|m| m.get(key).is_some()).count();
+    assert_eq!(["then", "hits", "motion", "things"].map(has), [407, 108, 436, 291]);
+    // Hyo's catch in 24 cuts, a script longer than any other; and Edge's stab, which goes on by itself
+    let named = |who: &str, command: &str| {
+        let f = list("fighters").iter().find(|f| f["name"] == who);
+        let mut all = f.and_then(|f| f["moves"].as_array()).into_iter().flatten();
+        all.rfind(|m| m["command"] == command).cloned().unwrap_or_default()
+    };
+    assert_eq!(named("Hyo", "23623+HK")["throw"]["damage"].as_array().map(Vec::len), Some(24));
+    assert_eq!(named("Edge", "23623+HP")["cancels"][0]["move"]["hits"].as_array().map(Vec::len), Some(4));
     // Batsu's rising uppercut: its code plays a second clip, and that one hits
     let m = list("fighters")[1]["moves"].as_array().unwrap().iter().find(|m| m["command"] == "623+LP").unwrap();
     assert_eq!((&m["then"][0]["clip"], &m["startup"]), (&"own_109".into(), &14.into()));
+    assert!(m["end"].as_u64() > m["startup"].as_u64());
     // every move plays a clip the fighter has, and hits with bones it has
     for f in list("fighters") {
         let clips: Vec<_> = f["clips"].as_array().unwrap().iter().map(|c| &c["name"]).collect();
@@ -157,6 +184,79 @@ fn the_whole_disc() {
             }
         }
     }
+}
+
+/// Files in memory, whole.
+#[derive(Default)]
+struct Kept(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl Vfs for Kept {
+    fn read(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+        self.0.lock().unwrap().get(path).cloned().ok_or_else(|| anyhow::anyhow!("no {path}"))
+    }
+    fn write(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {
+        self.0.lock().unwrap().insert(path.into(), data.to_vec());
+        Ok(())
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.0.lock().unwrap().contains_key(path)
+    }
+    fn list(&self, _: &str) -> anyhow::Result<Vec<Entry>> {
+        Ok(Vec::new())
+    }
+    fn remove_all(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// The JSON of a GLB.
+fn gltf(glb: &[u8]) -> Value {
+    let n = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&glb[20..20 + n]).unwrap()
+}
+
+#[test]
+fn what_swings_and_what_is_worn() {
+    let Some(disc) = real() else { return };
+    let (files, out) = (Files::open(&disc).unwrap(), Kept::default());
+    let ids = [4, 13, 16, 18];
+    std::thread::scope(|s| {
+        for n in ids {
+            let (files, out) = (&files, &out);
+            s.spawn(move || {
+                fighter::convert(files, &mut pack::Writer::new(out), n).unwrap();
+            });
+        }
+    });
+    let out = out.0.into_inner().unwrap();
+    let [shoma, hideo, hyo, sakura] = ids.map(|n| gltf(&out[&format!("models/fighters/pl{n:02}.glb")]));
+    let swings = |f: &Value, key: &str| {
+        let nodes = f["nodes"].as_array().unwrap().iter();
+        nodes
+            .filter(|n| n["extras"]["swing"].get(key).is_some())
+            .map(|n| n["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // Hideo's tie sways to the sides, Sakura's headband does not; her legs lift her skirt
+    assert_eq!([&shoma, &hideo, &hyo, &sakura].map(|f| swings(f, "x").len()), [0, 3, 4, 19]);
+    assert_eq!([&shoma, &hideo, &hyo, &sakura].map(|f| swings(f, "y").len()), [0, 3, 4, 0]);
+    assert_eq!(swings(&hyo, "place"), ["bone_15", "bone_16", "bone_17", "bone_18"]);
+    assert_eq!(swings(&sakura, "thigh"), ["cloth_00", "cloth_02"]);
+    assert_eq!(swings(&sakura, "straight"), ["cloth_01", "cloth_03"]);
+    // Shoma's bat is on his shoulder, and goes to his hands in some moves; other hands come with some
+    let bat = |clip: &str| {
+        let clip = shoma["animations"].as_array().unwrap().iter().find(|a| a["name"] == clip).unwrap();
+        let bone = shoma["nodes"].as_array().unwrap().iter().position(|n| n["name"] == "bone_15").unwrap();
+        clip["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["target"]["node"] == bone && c["target"]["path"] == "translation")
+    };
+    assert!(bat("own_101"));
+    let worn =
+        |f: &Value| f["animations"].as_array().unwrap().iter().filter(|a| a["extras"].get("models").is_some()).count();
+    assert!(worn(&shoma) > 0);
 }
 
 /// Cuts data short or changes some of its bytes.
@@ -236,6 +336,13 @@ fn damaged_pictures() {
             let _ = pictures::convert(f, w, name);
         });
     }
+}
+
+#[test]
+fn damaged_interface() {
+    damaged(6, 6, &["MENU.BIZ", "SELP1.BIZ", "SELP2.BIZ", "CEFT1.BIZ"], |f, w| {
+        let _ = interface::convert(f, w);
+    });
 }
 
 #[test]

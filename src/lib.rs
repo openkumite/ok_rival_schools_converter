@@ -7,6 +7,7 @@ pub mod code;
 pub mod disc;
 pub mod fighter;
 pub mod gltf;
+pub mod interface;
 pub mod math;
 pub mod model;
 pub mod moves;

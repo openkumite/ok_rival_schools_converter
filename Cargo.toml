@@ -1,6 +1,6 @@
 [package]
 name = "ok_rival_schools_converter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Converts your own Rival Schools: United by Fate disc image (PlayStation, USA, SLUS-00681) into a pack of its fighters, moves, arenas, effects, pictures, sounds, music and movies for OpenKumite"
 license = "MIT"

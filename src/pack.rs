@@ -26,7 +26,7 @@
 //! The fingerprint (FNV-1a 64 of every file's path and bytes, in the order of the conversion) names the conversion.
 
 use crate::disc::{Files, PRODUCT};
-use crate::{arena, audio, fighter, pictures};
+use crate::{arena, audio, fighter, interface, pictures};
 use anyhow::{Context, Result, anyhow};
 use ok_converter_common::disc::Disc;
 use ok_converter_common::io::{Ctx, Vfs};
@@ -38,8 +38,8 @@ pub const KIND: &str = "rival_schools";
 /// The pack's layout and content version: raised when a pack made before has to be made again.
 pub const FORMAT: i64 = 1;
 /// The manifest's lists.
-pub const LISTS: [&str; 10] =
-    ["fighters", "arenas", "effects", "images", "sounds", "tunes", "music", "voices", "movies", "story"];
+pub const LISTS: [&str; 11] =
+    ["fighters", "arenas", "effects", "images", "interface", "sounds", "tunes", "music", "voices", "movies", "story"];
 
 /// The manifest of a finished pack of this game (of any format).
 pub fn manifest(fs: &dyn Vfs) -> Option<Value> {
@@ -71,6 +71,7 @@ pub fn convert(ctx: &Ctx, disc: &Disc) -> Result<Value> {
             Ok(())
         }));
     }
+    jobs.push(Box::new(move |w| interface::convert(files, w).context("the interface")));
     for name in files.names() {
         jobs.push(Box::new(move |w| pictures::convert(files, w, name).with_context(|| name.to_string())));
     }

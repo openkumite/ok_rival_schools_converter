@@ -139,8 +139,8 @@ async function showModel(kind, item, note) {
 const TICKS = 60;
 let move = null, playing = true, byMove = true;
 
-/** The clips a move plays one after the other: [number, first tick]. */
-const partsOf = (i, m) => [[i, m?.start ?? 0], ...(m?.then ?? []).map(n => [model.item.clips.findIndex(c => c.name === n.clip), n.start])]
+/** The clips a move plays one after the other: [number, first tick, when: ticks after the blend to the first]. */
+const partsOf = (i, m) => [[i, m?.start ?? 0, 0], ...(m?.then ?? []).map(n => [model.item.clips.findIndex(c => c.name === n.clip), n.start, Math.max(1, n.at - m.blend)])]
   .filter(([i]) => i >= 0);
 
 /** The fighter's commands, each clip of one once: several states list the same. */
@@ -190,16 +190,19 @@ const travel = (clip, t) => clip.tracks.find(k => k.name === "travel.position")?
 function startMove(i, m, whole) {
   model.mixer.stopAllAction();
   let at = 0, moved = [0, 0];
-  const parts = (whole ? partsOf(i, m) : [[i, 0]]).map(([i, start], n) => {
+  const parts = (whole ? partsOf(i, m) : [[i, 0, 0]]).map(([i, start, when], n, all) => {
     const clip = model.gltf.animations[i], info = model.item.clips[i], first = Math.max(0, Math.min(start, info.ticks - 1));
     // (copies: evaluate gives the same array again)
-    const b = [...travel(clip, first / TICKS)], end = [...travel(clip, clip.duration)];
+    const length = Math.min(info.ticks - first, (all[n + 1]?.[2] ?? Infinity) - when);
+    const b = [...travel(clip, first / TICKS)], end = [...travel(clip, (first + length) / TICKS)];
+    at = when;
     const p = { info, clip, at, first, extra: model.gltf.parser.json.animations[i].extras, moved: [moved[0] - (n ? b[0] : 0), moved[1] - (n ? b[2] : 0)] };
     // the next one goes on where this one ends
     moved = [p.moved[0] + end[0], p.moved[1] + end[2]];
-    at += info.ticks - first;
+    at += length;
     return p;
   });
+  if (whole && (m?.end ?? m?.lands)) at = (m.end ?? m.lands) - m.blend;
   // some keep the last pose while they fly or slide: long enough to see it hit
   if (whole && m?.hit?.ticks && m.hit.from < 100) at = Math.max(at, m.hit.from - parts[0].first + Math.min(m.hit.ticks, 20));
   m ??= model.item.moves.find(m => m.clip === parts[0].info.name);
@@ -404,6 +407,7 @@ const sections = [
     { name: "Fighters' textures", items: D.fighters.flatMap(f => f.textures.map((file, i) => ({ file, name: f.name, note: `Costume ${i + 1}` }))) },
     { name: "Fighters' faces", items: D.fighters.flatMap(f => (f.faces || []).map((file, i) => ({ file, name: f.name, note: `Face ${i + 1}` }))) },
     { name: "Arenas", items: D.arenas.flatMap(a => [["backdrop", "Backdrop"], ["texture", "Floor"]].filter(([k]) => a[k]).map(([k, note]) => ({ file: a[k], name: a.name, note }))) },
+    { name: "Interface", items: (D.interface ?? []).map(sheet) },
     ...groups(D.images.map(sheet), i => i.group),
   ], show: g => show(g.name, pictures(g.items)) },
   { name: "Music", items: [{ name: "Streamed music", items: D.music }, ...groups(D.tunes, t => t.group).map(g => ({ ...g, name: `${g.name} sequences` }))],
